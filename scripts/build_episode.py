@@ -1,0 +1,226 @@
+#!/usr/bin/env python3
+"""Build a vertical SAGE episode from JSON using Gemini TTS + Gemini image generation."""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import subprocess
+import sys
+import wave
+from pathlib import Path
+
+from google import genai
+from google.genai import types
+from PIL import Image
+
+ROOT = Path(__file__).resolve().parents[1]
+ASSET = ROOT / "assets/sage/sage-character-sheet.png"
+OUT = ROOT / "output"
+TTS_MODEL = os.getenv("GEMINI_TTS_MODEL", "gemini-3.8-flash-tts")
+IMAGE_MODEL = os.getenv("GEMINI_IMAGE_MODEL", "gemini-3.1-flash-image")
+VOICE_BY_SPEAKER = {"SAGE": "Charon", "MONK": "Puck"}
+
+def run(cmd: list[str]) -> None:
+    print("+", " ".join(cmd), flush=True)
+    subprocess.run(cmd, check=True)
+
+def safe_name(value: str) -> str:
+    return re.sub(r"[^a-zA-Z0-9_-]+", "-", value).strip("-").lower()
+
+def require_tools() -> None:
+    if not os.getenv("GEMINI_API_KEY"):
+        raise RuntimeError("GEMINI_API_KEY is missing. Add it under GitHub Actions secrets.")
+    if not ASSET.exists():
+        raise FileNotFoundError(f"Missing SAGE character sheet: {ASSET}")
+    for tool in ("ffmpeg", "ffprobe"):
+        if subprocess.run(["which", tool], capture_output=True).returncode != 0:
+            raise RuntimeError(f"{tool} is not installed.")
+
+def generate_tts(client: genai.Client, scene: dict, index: int, work: Path) -> Path:
+    speaker = str(scene.get("speaker", "SAGE")).upper()
+    voice = VOICE_BY_SPEAKER.get(speaker, "Charon")
+    text = str(scene["text"]).strip()
+    style = str(scene.get("style", "Clear, engaging historical narration."))
+    response = client.models.generate_content(
+        model=TTS_MODEL,
+        contents=[{
+            "role": "user",
+            "parts": [{
+                "text": text,
+                "speech_metadata": {"style": style},
+            }],
+        }],
+        config={
+            "response_modalities": ["AUDIO"],
+            "speech_config": {"voice_config": {"voice": voice}},
+        },
+    )
+    audio = None
+    for candidate in (response.candidates or []):
+        for part in (candidate.content.parts or []):
+            if part.inline_data and part.inline_data.data:
+                audio = part.inline_data.data
+                break
+        if audio:
+            break
+    if not audio:
+        raise RuntimeError(f"Gemini returned no audio for scene {index}.")
+    path = work / f"voice-{index:02d}.wav"
+    path.write_bytes(audio)
+    return path
+
+def generate_scene_image(client: genai.Client, scene: dict, index: int, work: Path) -> Path:
+    prompt = (
+        "Create one polished 9:16 vertical 2D illustrated frame for a premium "
+        "dark-comedy historical storytelling channel. " 
+        "Use the attached SAGE character sheet as the exact character identity reference "
+        "whenever SAGE appears: charcoal-black raven feathers, expressive amber-gold eyes, "
+        "back-swept three-feather crest, short curved black beak, red royal cloak with gold "
+        "trim, round crown medallion. Preserve the same design; do not redesign him. "
+        "Visual style: bold ink outlines, warm parchment/sepia palette, bronze and burgundy "
+        "accents, storybook atmosphere, expressive readable composition, cinematic lighting. "
+        "No captions, no typography, no watermark. Avoid graphic gore. "
+        "Scene description: " + str(scene.get("visual_prompt", "A medieval castle interior."))
+    )
+    reference = Image.open(ASSET).convert("RGB")
+    response = client.models.generate_content(
+        model=IMAGE_MODEL,
+        contents=[
+            prompt,
+            types.Part.from_bytes(
+                data=ASSET.read_bytes(),
+                mime_type="image/png",
+            ),
+        ],
+        config=types.GenerateContentConfig(response_modalities=["IMAGE"]),
+    )
+    for candidate in (response.candidates or []):
+        for part in (candidate.content.parts or []):
+            if part.inline_data and part.inline_data.data:
+                path = work / f"scene-{index:02d}.png"
+                path.write_bytes(part.inline_data.data)
+                return path
+    raise RuntimeError(
+        f"Gemini image generation returned no image for scene {index}. "
+        "Check image-model access and quota."
+    )
+
+def make_srt(scene_data: list[tuple[Path, str]], output: Path) -> None:
+    """Create sentence-level captions using measured WAV durations."""
+    def duration(path: Path) -> float:
+        with wave.open(str(path), "rb") as wav:
+            return wav.getnframes() / float(wav.getframerate())
+    def stamp(seconds: float) -> str:
+        ms = int(round(seconds * 1000))
+        h, ms = divmod(ms, 3600000)
+        m, ms = divmod(ms, 60000)
+        s, ms = divmod(ms, 1000)
+        return f"{h:02}:{m:02}:{s:02},{ms:03}"
+    cursor = 0.0
+    blocks = []
+    n = 1
+    for audio, text in scene_data:
+        dur = duration(audio)
+        # Break into short readable chunks; timing is proportional to word count.
+        words = text.split()
+        chunks = []
+        for start in range(0, len(words), 7):
+            chunks.append(" ".join(words[start:start+7]))
+        weights = [max(1, len(c.split())) for c in chunks]
+        total = sum(weights)
+        for chunk, weight in zip(chunks, weights):
+            span = dur * weight / total
+            blocks.append(f"{n}\n{stamp(cursor)} --> {stamp(cursor + span)}\n{chunk}\n")
+            cursor += span
+            n += 1
+    output.write_text("\n".join(blocks), encoding="utf-8")
+
+def build_video(images: list[Path], audio_files: list[Path], srt: Path, final: Path, work: Path) -> None:
+    concat_audio = work / "audio-list.txt"
+    concat_audio.write_text("".join(f"file '{p.resolve()}'\n" for p in audio_files), encoding="utf-8")
+    full_audio = work / "narration.wav"
+    run(["ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", str(concat_audio), "-c", "copy", str(full_audio)])
+
+    # Create a per-scene video segment with a subtle slow zoom and consistent 1080x1920 framing.
+    segments = []
+    for i, img in enumerate(images):
+        audio = audio_files[i]
+        probe = subprocess.check_output([
+            "ffprobe", "-v", "error", "-show_entries", "format=duration",
+            "-of", "default=noprint_wrappers=1:nokey=1", str(audio)
+        ], text=True).strip()
+        duration = max(1.0, float(probe))
+        segment = work / f"segment-{i:02d}.mp4"
+        frames = max(30, int(duration * 30))
+        vf = (
+            "scale=1200:2134:force_original_aspect_ratio=increase,"
+            "crop=1080:1920,"
+            f"zoompan=z='min(zoom+0.0005,1.06)':d={frames}:s=1080x1920:fps=30,"
+            "setsar=1"
+        )
+        run([
+            "ffmpeg", "-y", "-loop", "1", "-i", str(img), "-i", str(audio),
+            "-t", f"{duration:.3f}", "-vf", vf, "-r", "30",
+            "-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p",
+            "-c:a", "aac", "-b:a", "192k", "-shortest", str(segment)
+        ])
+        segments.append(segment)
+
+    segment_list = work / "segments.txt"
+    segment_list.write_text("".join(f"file '{p.resolve()}'\n" for p in segments), encoding="utf-8")
+    silent = work / "picture-and-audio.mp4"
+    run(["ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", str(segment_list), "-c", "copy", str(silent)])
+    # Re-encode with readable white captions and dark outline.
+    subtitle_filter = f"subtitles={srt.as_posix()}:force_style='FontName=DejaVu Sans,FontSize=15,Bold=1,PrimaryColour=&H00FFFFFF,OutlineColour=&H00101010,BorderStyle=1,Outline=3,Shadow=1,Alignment=2,MarginV=110'"
+    run([
+        "ffmpeg", "-y", "-i", str(silent), "-vf", subtitle_filter,
+        "-c:v", "libx264", "-preset", "veryfast", "-crf", "20",
+        "-c:a", "copy", "-movflags", "+faststart", str(final)
+    ])
+
+def main() -> int:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--episode", required=True, help="Path to episode JSON")
+    args = parser.parse_args()
+    episode_path = Path(args.episode)
+    if not episode_path.is_absolute():
+        episode_path = ROOT / episode_path
+    if not episode_path.exists():
+        raise FileNotFoundError(f"Episode file not found: {episode_path}")
+    require_tools()
+    episode = json.loads(episode_path.read_text(encoding="utf-8"))
+    scenes = episode.get("scenes", [])
+    if not scenes:
+        raise ValueError("Episode JSON must contain a non-empty scenes array.")
+    OUT.mkdir(exist_ok=True)
+    work = OUT / safe_name(episode.get("episode_id", "episode"))
+    work.mkdir(parents=True, exist_ok=True)
+    client = genai.Client(api_key=os.environ["GEMINI_API_KEY"])
+
+    audio_files, images, caption_data = [], [], []
+    for i, scene in enumerate(scenes, start=1):
+        if not str(scene.get("text", "")).strip():
+            raise ValueError(f"Scene {i} has no narration text.")
+        print(f"Generating voice for scene {i}/{len(scenes)}...")
+        audio = generate_tts(client, scene, i, work)
+        print(f"Generating illustration for scene {i}/{len(scenes)}...")
+        image = generate_scene_image(client, scene, i, work)
+        audio_files.append(audio)
+        images.append(image)
+        caption_data.append((audio, str(scene["text"]).strip()))
+
+    srt = work / "captions.srt"
+    make_srt(caption_data, srt)
+    final = OUT / f"{safe_name(episode.get('episode_id', 'sage-episode'))}.mp4"
+    build_video(images, audio_files, srt, final, work)
+    print(f"\nSUCCESS: {final}")
+    return 0
+
+if __name__ == "__main__":
+    try:
+        raise SystemExit(main())
+    except Exception as exc:
+        print(f"\nBUILD FAILED: {exc}", file=sys.stderr)
+        raise
