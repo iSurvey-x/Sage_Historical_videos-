@@ -54,7 +54,7 @@ def generate_tts(client: genai.Client, scene: dict, index: int, work: Path) -> P
         }],
         config={
             "response_modalities": ["AUDIO"],
-            "speech_config": {"voice_config": {"voice": voice}},
+            "speech_config": {"voice_config": {"prebuilt_voice_config": {"voice_name": voice}}},
         },
     )
     audio = None
