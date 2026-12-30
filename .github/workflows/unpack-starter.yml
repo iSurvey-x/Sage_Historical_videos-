@@ -1,30 +1,52 @@
-name: Unpack SAGE starter
+name: SAGE Episode Builder
+
 on:
   workflow_dispatch:
-  push:
-    paths:
-      - ".github/workflows/unpack-starter.yml"
+    inputs:
+      episode:
+        description: "Episode JSON filename inside episodes/"
+        required: true
+        default: "ep001-kings-who-died.json"
+
 permissions:
-  contents: write
+  contents: read
+
 jobs:
-  unpack:
+  build:
     runs-on: ubuntu-latest
+    timeout-minutes: 60
     steps:
       - name: Check out repository
-        uses: actions/checkout@v4
-      - name: Extract starter project
+        uses: actions/checkout@v6
+
+      - name: Set up Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.11"
+          cache: "pip"
+
+      - name: Install FFmpeg and fonts
         run: |
-          unzip -o sage-historical-video-starter.zip -d .
-          find sage-historical-video-starter -maxdepth 4 -type f -print
-      - name: Commit extracted project files
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg fonts-dejavu-core
+
+      - name: Install Python dependencies
         run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          rm -f sage-historical-video-starter/.github/workflows/sage-episode.yml
-          cp -a sage-historical-video-starter/. .
-          rm -rf sage-historical-video-starter
-          git add -A
-          if ! git diff --cached --quiet; then
-            git commit -m "Extract SAGE historical video starter"
-            git push
-          fi
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Generate SAGE episode
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+        run: |
+          python scripts/build_episode.py --episode "episodes/${{ inputs.episode }}"
+
+      - name: Upload finished video and project outputs
+        uses: actions/upload-artifact@v6
+        with:
+          name: sage-episode-output
+          path: |
+            output/*.mp4
+            output/**
+          if-no-files-found: error
+          retention-days: 7
