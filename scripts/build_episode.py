@@ -19,7 +19,6 @@ ROOT = Path(__file__).resolve().parents[1]
 ASSET = ROOT / "assets/sage/sage-character-sheet.png"
 OUT = ROOT / "output"
 TTS_MODEL = os.getenv("GEMINI_TTS_MODEL", "gemini-3.8-flash-tts")
-IMAGE_MODEL = os.getenv("GEMINI_IMAGE_MODEL", "gemini-3.1-flash-image")
 VOICE_BY_SPEAKER = {"SAGE": "Charon", "MONK": "Puck"}
 
 def run(cmd: list[str]) -> None:
@@ -102,41 +101,59 @@ def generate_tts(client: genai.Client, scene: dict, index: int, work: Path) -> P
     path.write_bytes(audio)
     return path
 
-def generate_scene_image(client: genai.Client, scene: dict, index: int, work: Path) -> Path:
+def generate_scene_image(scene: dict, index: int, work: Path) -> Path:
+    """Generate a scene illustration with Cloudflare Workers AI FLUX.1 Schnell."""
+    import base64
+    import requests
+
+    if not os.getenv("CLOUDFLARE_ACCOUNT_ID") or not os.getenv("CLOUDFLARE_API_TOKEN"):
+        raise RuntimeError(
+            "Cloudflare credentials missing. Add CLOUDFLARE_ACCOUNT_ID and "
+            "CLOUDFLARE_API_TOKEN to GitHub Actions secrets."
+        )
+
     prompt = (
-        "Create one polished 9:16 vertical 2D illustrated frame for a premium "
-        "dark-comedy historical storytelling channel. " 
-        "Use the attached SAGE character sheet as the exact character identity reference "
-        "whenever SAGE appears: charcoal-black raven feathers, expressive amber-gold eyes, "
-        "back-swept three-feather crest, short curved black beak, red royal cloak with gold "
-        "trim, round crown medallion. Preserve the same design; do not redesign him. "
-        "Visual style: bold ink outlines, warm parchment/sepia palette, bronze and burgundy "
-        "accents, storybook atmosphere, expressive readable composition, cinematic lighting. "
-        "No captions, no typography, no watermark. Avoid graphic gore. "
-        "Scene description: " + str(scene.get("visual_prompt", "A medieval castle interior."))
+        "Vertical 9:16 premium 2D illustrated frame for a dark-comedy historical "
+        "storytelling animation. Recurring narrator SAGE: an intelligent ancient "
+        "raven with charcoal-black feathers, subtle midnight-blue highlights, "
+        "large expressive amber-gold eyes, a distinctive three-feather crest swept "
+        "backwards, short curved black beak, compact body, dramatic personality, "
+        "wearing a red royal cloak with gold trim and a round crown medallion. "
+        "Keep SAGE visually consistent whenever he appears. "
+        "Visual style: bold clean ink outlines, warm parchment and sepia palette, "
+        "bronze and burgundy accents, expressive storybook illustration, cinematic "
+        "lighting, readable composition. No text, captions, lettering, watermark "
+        "or graphic gore. Scene: "
+        + str(scene.get("visual_prompt", "A medieval castle interior."))
     )
-    reference = Image.open(ASSET).convert("RGB")
-    response = client.models.generate_content(
-        model=IMAGE_MODEL,
-        contents=[
-            prompt,
-            types.Part.from_bytes(
-                data=ASSET.read_bytes(),
-                mime_type="image/png",
-            ),
-        ],
-        config=types.GenerateContentConfig(response_modalities=["IMAGE"]),
+    url = (
+        "https://api.cloudflare.com/client/v4/accounts/"
+        + os.environ["CLOUDFLARE_ACCOUNT_ID"]
+        + "/ai/run/@cf/black-forest-labs/flux-1-schnell"
     )
-    for candidate in (response.candidates or []):
-        for part in (candidate.content.parts or []):
-            if part.inline_data and part.inline_data.data:
-                path = work / f"scene-{index:02d}.png"
-                path.write_bytes(part.inline_data.data)
-                return path
-    raise RuntimeError(
-        f"Gemini image generation returned no image for scene {index}. "
-        "Check image-model access and quota."
+    response = requests.post(
+        url,
+        headers={
+            "Authorization": "Bearer " + os.environ["CLOUDFLARE_API_TOKEN"],
+            "Content-Type": "application/json",
+        },
+        json={"prompt": prompt, "steps": 8},
+        timeout=300,
     )
+    if not response.ok:
+        raise RuntimeError(
+            f"Cloudflare image request failed ({response.status_code}): "
+            f"{response.text[:2000]}"
+        )
+    data = response.json()
+    image_b64 = (data.get("result") or {}).get("image")
+    if not image_b64:
+        raise RuntimeError(
+            "Cloudflare returned no image data: " + json.dumps(data)[:2000]
+        )
+    path = work / f"scene-{index:02d}.jpg"
+    path.write_bytes(base64.b64decode(image_b64))
+    return path
 
 def make_srt(scene_data: list[tuple[Path, str]], output: Path) -> None:
     """Create sentence-level captions using measured WAV durations."""
@@ -237,7 +254,7 @@ def main() -> int:
         print(f"Generating voice for scene {i}/{len(scenes)}...")
         audio = generate_tts(client, scene, i, work)
         print(f"Generating illustration for scene {i}/{len(scenes)}...")
-        image = generate_scene_image(client, scene, i, work)
+        image = generate_scene_image(scene, i, work)
         audio_files.append(audio)
         images.append(image)
         caption_data.append((audio, str(scene["text"]).strip()))
