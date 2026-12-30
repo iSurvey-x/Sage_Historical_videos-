@@ -16,10 +16,11 @@ jobs:
         run: |
           unzip -o sage-historical-video-starter.zip -d .
           find sage-historical-video-starter -maxdepth 4 -type f -print
-      - name: Commit extracted project
+      - name: Commit extracted project files
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          rm -f sage-historical-video-starter/.github/workflows/sage-episode.yml
           cp -a sage-historical-video-starter/. .
           rm -rf sage-historical-video-starter
           git add -A
