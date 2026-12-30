@@ -39,34 +39,65 @@ def require_tools() -> None:
             raise RuntimeError(f"{tool} is not installed.")
 
 def generate_tts(client: genai.Client, scene: dict, index: int, work: Path) -> Path:
+    """Generate speech using the documented Gemini REST generateContent payload."""
+    import base64
+    import requests
+
     speaker = str(scene.get("speaker", "SAGE")).upper()
     voice = VOICE_BY_SPEAKER.get(speaker, "Charon")
     text = str(scene["text"]).strip()
     style = str(scene.get("style", "Clear, engaging historical narration."))
-    response = client.models.generate_content(
-        model=TTS_MODEL,
-        contents=[{
-            "role": "user",
-            "parts": [{
-                "text": text,
-                "speech_metadata": {"style": style},
-            }],
-        }],
-        config={
-            "response_modalities": ["AUDIO"],
-            "speech_config": {"voice_config": {"prebuilt_voice_config": {"voice_name": voice}}},
-        },
+
+    # For generateContent TTS, delivery guidance belongs in the text prompt.
+    # speech_metadata annotations are supported by the Interactions API, not
+    # by the generateContent Part schema.
+    prompt_text = (
+        "Read the following narration aloud. " + style +
+        "\\n\\nNarration:\\n" + text
     )
-    audio = None
-    for candidate in (response.candidates or []):
-        for part in (candidate.content.parts or []):
-            if part.inline_data and part.inline_data.data:
-                audio = part.inline_data.data
+    api_key = os.environ["GEMINI_API_KEY"]
+    url = (
+        "https://generativelanguage.googleapis.com/v1beta/"
+        + f"models/{TTS_MODEL}:generateContent"
+    )
+    payload = {
+        "contents": [{"parts": [{"text": prompt_text}]}],
+        "generationConfig": {
+            "responseModalities": ["AUDIO"],
+            "speechConfig": {
+                "voiceConfig": {
+                    "prebuiltVoiceConfig": {"voiceName": voice}
+                }
+            },
+        },
+    }
+    response = requests.post(
+        url,
+        params={"key": api_key},
+        json=payload,
+        timeout=180,
+    )
+    if not response.ok:
+        raise RuntimeError(
+            f"Gemini TTS request failed ({response.status_code}): "
+            f"{response.text[:2000]}"
+        )
+    data = response.json()
+    audio_b64 = None
+    for candidate in data.get("candidates", []):
+        for part in candidate.get("content", {}).get("parts", []):
+            inline = part.get("inlineData") or {}
+            if inline.get("data"):
+                audio_b64 = inline["data"]
                 break
-        if audio:
+        if audio_b64:
             break
-    if not audio:
-        raise RuntimeError(f"Gemini returned no audio for scene {index}.")
+    if not audio_b64:
+        raise RuntimeError(
+            f"Gemini returned no audio for scene {index}: "
+            f"{json.dumps(data)[:2000]}"
+        )
+    audio = base64.b64decode(audio_b64)
     path = work / f"voice-{index:02d}.wav"
     path.write_bytes(audio)
     return path
