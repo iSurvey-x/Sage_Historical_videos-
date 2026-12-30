@@ -1,6 +1,13 @@
 name: SAGE Episode Builder
 
 on:
+  push:
+    branches: [main]
+    paths:
+      - "episodes/**"
+      - "scripts/**"
+      - ".github/workflows/unpack-starter.yml"
+      - "requirements.txt"
   workflow_dispatch:
     inputs:
       episode:
@@ -38,6 +45,8 @@ jobs:
       - name: Generate SAGE episode
         env:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
         run: |
           python scripts/build_episode.py --episode "episodes/${{ inputs.episode }}"
 
