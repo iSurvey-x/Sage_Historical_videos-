@@ -1,6 +1,9 @@
 name: Unpack SAGE starter
 on:
   workflow_dispatch:
+  push:
+    paths:
+      - ".github/workflows/unpack-starter.yml"
 permissions:
   contents: write
 jobs:
