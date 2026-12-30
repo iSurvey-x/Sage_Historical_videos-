@@ -1,0 +1,26 @@
+name: Unpack SAGE starter
+on:
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  unpack:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+      - name: Extract starter project
+        run: |
+          unzip -o sage-historical-video-starter.zip -d .
+          find sage-historical-video-starter -maxdepth 4 -type f -print
+      - name: Commit extracted project
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          cp -a sage-historical-video-starter/. .
+          rm -rf sage-historical-video-starter
+          git add -A
+          if ! git diff --cached --quiet; then
+            git commit -m "Extract SAGE historical video starter"
+            git push
+          fi
