@@ -48,7 +48,7 @@ jobs:
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
         run: |
-          python scripts/build_episode.py --episode "episodes/${{ inputs.episode }}"
+          python scripts/build_episode.py --episode "episodes/${{ inputs.episode || 'ep001-kings-who-died.json' }}"
 
       - name: Upload finished video and project outputs
         uses: actions/upload-artifact@v6
