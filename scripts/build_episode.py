@@ -53,7 +53,7 @@ def generate_tts(client: genai.Client, scene: dict, index: int, work: Path) -> P
     # by the generateContent Part schema.
     prompt_text = (
         "Read the following narration aloud. " + style +
-        "\\n\\nNarration:\\n" + text
+        "\n\nNarration:\n" + text
     )
     api_key = os.environ["GEMINI_API_KEY"]
     url = (
