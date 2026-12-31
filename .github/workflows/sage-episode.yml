@@ -1,0 +1,68 @@
+name: Bone & Pip Episode Builder
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: Build scope
+        required: true
+        default: test
+        type: choice
+        options: [test, full]
+      script_path:
+        description: Episode script path
+        required: true
+        default: scripts/ep001-bone-pip-short.txt
+        type: string
+      compare_line3:
+        description: Export Line 3 in Charon and Fenrir
+        required: true
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+      CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
+      CF_API_TOKEN: ${{ secrets.CF_API_TOKEN }}
+      PYTHONUNBUFFERED: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg libcairo2 fonts-nunito fonts-liberation
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+      - name: Install Python dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install "google-genai>=2.25.0" openai-whisper cairosvg pillow numpy
+      - name: Cache TTS and SFX
+        uses: actions/cache@v4
+        with:
+          path: |
+            .cache/tts
+            .cache/sfx
+          key: bone-pip-audio-v1-${{ runner.os }}-${{ hashFiles('scripts/ep001-bone-pip-short.txt', 'assets/sfx/*.wav') }}
+          restore-keys: bone-pip-audio-v1-${{ runner.os }}-
+      - name: Build Short
+        run: python scripts/runner_build.py --mode "${{ inputs.mode }}" --script "${{ inputs.script_path }}" --compare-line3 "${{ inputs.compare_line3 }}"
+      - name: Upload render artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: bone-and-pip-${{ inputs.mode }}
+          if-no-files-found: error
+          path: |
+            dist/*.mp4
+            dist/line3_compare/
+            dist/words.json
+            dist/captions.ass
