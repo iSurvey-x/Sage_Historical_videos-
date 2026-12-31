@@ -1,0 +1,11 @@
+# Generated media and caches
+.cache/
+dist/
+__pycache__/
+*.py[cod]
+*.wav
+*.mp4
+.env
+.venv/
+venv/
+.DS_Store
