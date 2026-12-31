@@ -1,0 +1,6 @@
+# Bone & Pip Studio - runtime dependencies
+google-genai>=2.25.0
+cairosvg
+pillow
+numpy
+openai-whisper
