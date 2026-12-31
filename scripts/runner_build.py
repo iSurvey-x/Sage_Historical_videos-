@@ -1,6 +1,6 @@
 """End-to-end Bone & Pip Shorts renderer."""
 from pathlib import Path
-import argparse, hashlib, json, os, re, subprocess, wave, time
+import argparse, hashlib, json, os, re, subprocess, wave, time, urllib.request, urllib.error
 import numpy as np
 from character_sheet import render_frame
 from sfx_mixer import mix_timeline
@@ -8,8 +8,6 @@ from sfx_mixer import mix_timeline
 ROOT=Path(__file__).resolve().parents[1]
 CACHE=ROOT/".cache"/"tts"; DIST=ROOT/"dist"
 RATE=24000
-_LAST_TTS_REQUEST=0.0
-TTS_MIN_INTERVAL=float(os.getenv("GEMINI_TTS_MIN_INTERVAL","22"))
 
 def run(cmd):
     subprocess.run([str(x) for x in cmd], check=True)
@@ -28,8 +26,9 @@ def pcm_wav(data, path, rate=RATE):
         f.setnchannels(1); f.setsampwidth(2); f.setframerate(rate); f.writeframes(data)
 
 def tts_line(text, speaker, style, mock=False):
-    global _LAST_TTS_REQUEST
-    key=hashlib.sha256(f"v2|{speaker}|{style}|{text}".encode()).hexdigest()
+    # Versioned cache prevents old Gemini audio from being reused.
+    voice="orpheus" if speaker=="BONE" else "luna"
+    key=hashlib.sha256(f"cloudflare-aura1-v1|{speaker}|{voice}|{style}|{text}".encode()).hexdigest()
     out=CACHE/f"{key}.wav"
     if out.exists(): return out
     CACHE.mkdir(parents=True,exist_ok=True)
@@ -38,47 +37,38 @@ def tts_line(text, speaker, style, mock=False):
         t=np.arange(int(RATE*duration))/RATE
         data=(np.sin(2*np.pi*180*t)*np.exp(-t*.08)*1800).astype("<i2").tobytes()
         pcm_wav(data,out); return out
-    api=os.getenv("GEMINI_API_KEY")
-    if not api: raise RuntimeError("GEMINI_API_KEY is missing.")
-    from google import genai
-    from google.genai import types
-    client=genai.Client(api_key=api,http_options={"api_version":"v1beta"})
-    prompt=f"Read this line as {speaker}. Delivery: {style}. Natural expressive storytelling. Text: {text}"
-    last_error=None
-    for attempt in range(5):
-        wait=TTS_MIN_INTERVAL-(time.monotonic()-_LAST_TTS_REQUEST)
-        if wait>0:
-            print(f"Gemini TTS pacing: waiting {wait:.1f}s before next request.",flush=True)
-            time.sleep(wait)
-        _LAST_TTS_REQUEST=time.monotonic()
-        try:
-            response=client.models.generate_content(
-                model=os.getenv("GEMINI_TTS_MODEL","gemini-2.5-flash-preview-tts"),
-                contents=prompt,
-                config=types.GenerateContentConfig(
-                    response_modalities=["AUDIO"],
-                    speech_config=types.SpeechConfig(
-                        voice_config=types.VoiceConfig(
-                            prebuilt_voice_config=types.PrebuiltVoiceConfig(voice_name="Kore" if speaker=="BONE" else "Puck")
-                        )
-                    )
-                )
-            )
-            parts=response.candidates[0].content.parts
-            audio=next((p.inline_data.data for p in parts if p.inline_data and p.inline_data.data),None)
-            if not audio: raise RuntimeError("Gemini returned no audio data.")
-            pcm_wav(audio,out)
-            return out
-        except Exception as exc:
-            last_error=exc
-            message=str(exc).lower()
-            is_quota=("429" in message or "resource_exhausted" in message or "quota" in message)
-            if not is_quota or attempt==4:
-                raise
-            delay=45*(attempt+1)
-            print(f"Gemini TTS quota limit reached. Retrying in {delay}s (attempt {attempt+2}/5).",flush=True)
-            time.sleep(delay)
-    raise last_error
+
+    account=os.getenv("CF_ACCOUNT_ID")
+    token=os.getenv("CF_API_TOKEN")
+    if not account or not token:
+        raise RuntimeError("Cloudflare TTS needs CF_ACCOUNT_ID and CF_API_TOKEN GitHub Actions secrets.")
+    endpoint=f"https://api.cloudflare.com/client/v4/accounts/{account}/ai/run/@cf/deepgram/aura-1"
+    payload=json.dumps({"text":text,"speaker":voice,"encoding":"mp3"}).encode("utf-8")
+    request=urllib.request.Request(endpoint,data=payload,headers={
+        "Authorization":f"Bearer {token}",
+        "Content-Type":"application/json",
+        "Accept":"audio/mpeg"
+    },method="POST")
+    try:
+        with urllib.request.urlopen(request,timeout=180) as response:
+            audio=response.read()
+            content_type=response.headers.get("Content-Type","")
+    except urllib.error.HTTPError as exc:
+        detail=exc.read().decode("utf-8","replace")
+        raise RuntimeError(f"Cloudflare Aura TTS failed (HTTP {exc.code}): {detail[:1200]}") from exc
+    if not audio:
+        raise RuntimeError("Cloudflare Aura TTS returned an empty audio response.")
+    # Cloudflare's REST endpoint returns MPEG audio; normalize it for the existing renderer.
+    mp3=out.with_suffix(".mp3")
+    mp3.write_bytes(audio)
+    try:
+        run(["ffmpeg","-y","-i",mp3,"-ac","1","-ar",str(RATE),"-c:a","pcm_s16le",out])
+    except Exception:
+        raise RuntimeError(f"Could not decode Cloudflare TTS response (Content-Type: {content_type}).")
+    finally:
+        if mp3.exists(): mp3.unlink()
+    print(f"Cloudflare Aura voice generated: {speaker} / {voice}",flush=True)
+    return out
 
 def duration(path):
     with wave.open(str(path),"rb") as f: return f.getnframes()/f.getframerate()
