@@ -1,6 +1,6 @@
 """End-to-end Bone & Pip Shorts renderer."""
 from pathlib import Path
-import argparse, hashlib, json, os, re, subprocess, wave
+import argparse, hashlib, json, os, re, subprocess, wave, time
 import numpy as np
 from character_sheet import render_frame
 from sfx_mixer import mix_timeline
@@ -8,6 +8,8 @@ from sfx_mixer import mix_timeline
 ROOT=Path(__file__).resolve().parents[1]
 CACHE=ROOT/".cache"/"tts"; DIST=ROOT/"dist"
 RATE=24000
+_LAST_TTS_REQUEST=0.0
+TTS_MIN_INTERVAL=float(os.getenv("GEMINI_TTS_MIN_INTERVAL","22"))
 
 def run(cmd):
     subprocess.run([str(x) for x in cmd], check=True)
@@ -22,11 +24,11 @@ def parse_script(path):
 
 def pcm_wav(data, path, rate=RATE):
     path.parent.mkdir(parents=True,exist_ok=True)
-    # Gemini TTS returns raw 16-bit little-endian PCM.
     with wave.open(str(path),"wb") as f:
         f.setnchannels(1); f.setsampwidth(2); f.setframerate(rate); f.writeframes(data)
 
 def tts_line(text, speaker, style, mock=False):
+    global _LAST_TTS_REQUEST
     key=hashlib.sha256(f"v2|{speaker}|{style}|{text}".encode()).hexdigest()
     out=CACHE/f"{key}.wav"
     if out.exists(): return out
@@ -42,23 +44,41 @@ def tts_line(text, speaker, style, mock=False):
     from google.genai import types
     client=genai.Client(api_key=api,http_options={"api_version":"v1beta"})
     prompt=f"Read this line as {speaker}. Delivery: {style}. Natural expressive storytelling. Text: {text}"
-    response=client.models.generate_content(
-        model=os.getenv("GEMINI_TTS_MODEL","gemini-2.5-flash-preview-tts"),
-        contents=prompt,
-        config=types.GenerateContentConfig(
-            response_modalities=["AUDIO"],
-            speech_config=types.SpeechConfig(
-                voice_config=types.VoiceConfig(
-                    prebuilt_voice_config=types.PrebuiltVoiceConfig(voice_name="Kore" if speaker=="BONE" else "Puck")
+    last_error=None
+    for attempt in range(5):
+        wait=TTS_MIN_INTERVAL-(time.monotonic()-_LAST_TTS_REQUEST)
+        if wait>0:
+            print(f"Gemini TTS pacing: waiting {wait:.1f}s before next request.",flush=True)
+            time.sleep(wait)
+        _LAST_TTS_REQUEST=time.monotonic()
+        try:
+            response=client.models.generate_content(
+                model=os.getenv("GEMINI_TTS_MODEL","gemini-2.5-flash-preview-tts"),
+                contents=prompt,
+                config=types.GenerateContentConfig(
+                    response_modalities=["AUDIO"],
+                    speech_config=types.SpeechConfig(
+                        voice_config=types.VoiceConfig(
+                            prebuilt_voice_config=types.PrebuiltVoiceConfig(voice_name="Kore" if speaker=="BONE" else "Puck")
+                        )
+                    )
                 )
             )
-        )
-    )
-    parts=response.candidates[0].content.parts
-    audio=next((p.inline_data.data for p in parts if p.inline_data and p.inline_data.data),None)
-    if not audio: raise RuntimeError("Gemini returned no audio data.")
-    pcm_wav(audio,out)
-    return out
+            parts=response.candidates[0].content.parts
+            audio=next((p.inline_data.data for p in parts if p.inline_data and p.inline_data.data),None)
+            if not audio: raise RuntimeError("Gemini returned no audio data.")
+            pcm_wav(audio,out)
+            return out
+        except Exception as exc:
+            last_error=exc
+            message=str(exc).lower()
+            is_quota=("429" in message or "resource_exhausted" in message or "quota" in message)
+            if not is_quota or attempt==4:
+                raise
+            delay=45*(attempt+1)
+            print(f"Gemini TTS quota limit reached. Retrying in {delay}s (attempt {attempt+2}/5).",flush=True)
+            time.sleep(delay)
+    raise last_error
 
 def duration(path):
     with wave.open(str(path),"rb") as f: return f.getnframes()/f.getframerate()
@@ -87,16 +107,15 @@ def main():
     if args.mode=="test": rows=rows[:7]
     audio=[]; images=[]; lengths=[]; total=0
     for i,row in enumerate(rows,1):
+        print(f"Preparing dialogue {i}/{len(rows)} ({row['speaker']}).",flush=True)
         wav=tts_line(row["text"],row["speaker"],row["style"])
         d=duration(wav); audio.append(wav); lengths.append(d)
         img=DIST/f"scene_{i:02d}.png"
         render_frame(row["scene"],i,img)
         images.append(img); total+=d
-    # Concatenate speech WAVs without re-encoding.
     speech=DIST/"speech.wav"; concat=DIST/"speech_concat.txt"
     concat.write_text("".join(f"file '{p.resolve()}'\n" for p in audio))
     run(["ffmpeg","-y","-f","concat","-safe","0","-i",concat,"-c","copy",speech])
-    # Build scene video segments with each corresponding line duration.
     segments=[]
     for i,(img,d) in enumerate(zip(images,lengths),1):
         seg=DIST/f"seg_{i:02d}.mp4"; segments.append(seg)
@@ -105,7 +124,6 @@ def main():
     listing.write_text("".join(f"file '{p.resolve()}'\n" for p in segments))
     rawvideo=DIST/"picture.mp4"
     run(["ffmpeg","-y","-f","concat","-safe","0","-i",listing,"-c","copy",rawvideo])
-    # Whisper word-level timing.
     import whisper
     model=whisper.load_model("base")
     result=model.transcribe(str(speech),word_timestamps=True,verbose=False)
