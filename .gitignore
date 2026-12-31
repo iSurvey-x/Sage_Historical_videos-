@@ -1,0 +1,23 @@
+# --- Build noise & generated media (never committed) ---
+.cache/
+dist/
+__pycache__/
+*.pyc
+*.wav
+*.mp4
+*.mp3
+*.mov
+*.png
+*.ass
+*.json.tmp
+
+# --- Local secrets: NEVER commit ---
+.env
+.env.*
+!.env.example
+
+# --- Editor / OS ---
+.DS_Store
+.idea/
+.vscode/
+*.swp
