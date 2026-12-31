@@ -86,6 +86,9 @@ jobs:
           restore-keys: |
             bone-pip-cache-${{ runner.os }}-
 
+      - name: Self-test (ffmpeg, cairo, Gemini request shape, SFX, captions)
+        run: python scripts/runner_build.py --selftest
+
       - name: Render episode
         env:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}

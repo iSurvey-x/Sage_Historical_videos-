@@ -56,6 +56,17 @@ LEAD_IN = 0.18               # tiny breath before the first word
 TAIL = 0.65                  # outro breathing room after the last word
 
 TTS_MODEL = os.getenv("GEMINI_TTS_MODEL", "gemini-3.8-flash-tts")
+#: Tried in order until one works, so a model rename never breaks a build.
+TTS_MODEL_FALLBACKS = ("gemini-2.5-flash-preview-tts", "gemini-2.5-pro-preview-tts")
+
+
+def tts_models() -> list[str]:
+    """Ordered, de-duplicated list of TTS models to try."""
+    out: list[str] = []
+    for model in (TTS_MODEL, *TTS_MODEL_FALLBACKS):
+        if model and model not in out:
+            out.append(model)
+    return out
 VOICE = {"BONE": ("Charon", "brisk, theatrical dark-history narrator, sharp comedic timing"),
          "PIP": ("Puck", "panicked, breathless gravedigger")}
 
@@ -209,48 +220,72 @@ def _extract_audio(resp) -> tuple[bytes, str]:
     raise RuntimeError("Gemini TTS response contained no inline audio data.")
 
 
-def _gemini_synthesize(text: str, voice: str, style: str, api_key: str) -> tuple[bytes, str]:
-    """One Gemini TTS call. Style direction travels in speech_metadata."""
-    client, types = _genai_client(api_key)
-    payload_part = {
-        "text": text,
-        "speech_metadata": {"style": style, "voice": voice},
-    }
-    attempts = [
-        lambda: client.models.generate_content(
-            model=TTS_MODEL,
-            contents=[{"role": "user", "parts": [payload_part]}],
-        ),
-    ]
-
-    def _types_attempt():
-        SpeechMetadata = getattr(types, "SpeechMetadata", None)
-        Part = getattr(types, "Part", None)
-        if Part is None:
-            raise RuntimeError("google-genai types.Part unavailable")
-        kwargs = {"text": text}
-        if SpeechMetadata is not None:
-            kwargs["speech_metadata"] = SpeechMetadata(style=style, voice=voice)
-        else:
-            kwargs["speech_metadata"] = {"style": style, "voice": voice}
-        return client.models.generate_content(
-            model=TTS_MODEL,
-            contents=[{"role": "user", "parts": [Part(**kwargs)]}],
+def _voice_config(types, voice: str):
+    """Prebuilt Gemini voice -> VoiceConfig (the voice lives in request config)."""
+    return types.SpeechConfig(
+        voice_config=types.VoiceConfig(
+            prebuilt_voice_config=types.PrebuiltVoiceConfig(voice_name=voice)
         )
+    )
 
-    attempts.append(_types_attempt)
 
-    last = None
-    for attempt in attempts:
+def _build_request(types, text: str, voice: str, style: str, with_style: bool):
+    """Build (config, content) for one TTS call.
+
+    CRITICAL: the style direction goes in ``Part.speech_metadata`` (never inside
+    the spoken text) and the voice name goes in ``SpeechConfig.voice_config`` -
+    the SDK's SpeechMetadata only accepts ``speaker`` and ``style``.
+    """
+    kwargs = {"response_modalities": ["AUDIO"]}
+    try:
+        kwargs["speech_config"] = _voice_config(types, voice)
+    except Exception:
+        pass  # older SDK: voice unsupported here, let the server decide
+    config = types.GenerateContentConfig(**kwargs)
+
+    part_kwargs = {"text": text}
+    if with_style:
         try:
-            resp = attempt()
-        except Exception as exc:  # try the next call shape
-            last = exc
-            continue
-        return _extract_audio(resp)
+            part_kwargs["speech_metadata"] = types.SpeechMetadata(style=style)
+        except Exception:
+            pass
+    content = types.Content(role="user", parts=[types.Part(**part_kwargs)])
+    return config, content
+
+
+def _gemini_synthesize(text: str, voice: str, style: str, api_key: str):
+    """One Gemini TTS call, trying model + request-shape variants in order.
+
+    Returns (audio_bytes, mime_type, model_that_worked).
+    """
+    client, types = _genai_client(api_key)
+    errors: list[str] = []
+
+    for model in tts_models():
+        for with_style in (True, False):
+            try:
+                config, content = _build_request(types, text, voice, style, with_style)
+            except Exception as exc:
+                errors.append(f"{model} style={with_style} build: {type(exc).__name__}: {exc}")
+                continue
+            try:
+                resp = client.models.generate_content(
+                    model=model, contents=[content], config=config)
+            except Exception as exc:
+                errors.append(f"{model} style={with_style}: {type(exc).__name__}: {exc}")
+                continue
+            try:
+                data, mime = _extract_audio(resp)
+            except Exception as exc:
+                errors.append(f"{model} style={with_style} audio: {exc}")
+                continue
+            if not with_style:
+                log(f"TTS note: {model} rejected speech_metadata style; used voice-only request")
+            return data, mime, model
+
     raise RuntimeError(
-        "Gemini TTS failed for both request shapes. Last error: "
-        f"{type(last).__name__}: {last}"
+        "Gemini TTS failed for every model/request shape tried.\n  "
+        + "\n  ".join(errors[-6:])
     )
 
 
@@ -285,17 +320,25 @@ def tts_segment(text: str, speaker: str, style: str) -> Path:
     """Return a cached, trimmed WAV for one spoken segment."""
     voice, default_style = VOICE[speaker]
     style = style or default_style
-    key = hashlib.sha256(
-        f"v3|{TTS_MODEL}|{speaker}|{voice}|{style}|{text}".encode("utf-8")
-    ).hexdigest()
-    out = CACHE_TTS / f"{key}.wav"
-    if out.exists() and out.stat().st_size > 512:
-        return out
+
+    def cache_path(model: str) -> Path:
+        key = hashlib.sha256(
+            f"v4|{model}|{speaker}|{voice}|{style}|{text}".encode("utf-8")
+        ).hexdigest()
+        return CACHE_TTS / f"{key}.wav"
+
+    for model in tts_models():          # any already-cached model wins
+        cached = cache_path(model)
+        if cached.exists() and cached.stat().st_size > 512:
+            return cached
 
     CACHE_TTS.mkdir(parents=True, exist_ok=True)
 
     if os.getenv("BONE_PIP_MOCK_TTS") == "1":
         # Local pipeline QA only: never publish mock audio.
+        out = cache_path("mock")
+        if out.exists() and out.stat().st_size > 512:
+            return out
         dur = max(0.7, 0.30 * len(text.split()))
         n = int(RATE * dur)
         t = np.arange(n) / RATE
@@ -315,9 +358,10 @@ def tts_segment(text: str, speaker: str, style: str) -> Path:
             "secret (Settings -> Secrets and variables -> Actions), or export it "
             "locally. BONE_PIP_MOCK_TTS=1 renders layout-only mock audio."
         )
-    raw, mime = _gemini_synthesize(text, voice, style, api_key)
+    raw, mime, model_used = _gemini_synthesize(text, voice, style, api_key)
+    out = cache_path(model_used)
     _decode_to_wav(raw, mime, out)
-    log(f"TTS {speaker}/{voice} <- {text[:48]!r}")
+    log(f"TTS {speaker}/{voice} via {model_used} <- {text[:48]!r}")
     return out
 
 
@@ -613,12 +657,107 @@ def build_cue_events(shots: list[dict]) -> list[dict]:
 # --------------------------------------------------------------------------- #
 # Main build
 # --------------------------------------------------------------------------- #
+
+# --------------------------------------------------------------------------- #
+# Self-test - fails fast before spending API quota or render minutes
+# --------------------------------------------------------------------------- #
+def selftest() -> int:
+    """Validate every moving part without touching the network."""
+    problems: list[str] = []
+    checks: list[tuple[str, bool, str]] = []
+
+    def check(name: str, ok: bool, detail: str = "") -> None:
+        checks.append((name, bool(ok), detail))
+        if not ok:
+            problems.append(f"{name}: {detail}")
+
+    # 1. ffmpeg + required filters
+    try:
+        exe = ffmpeg_exe()
+        out = subprocess.run([exe, "-hide_banner", "-filters"], capture_output=True,
+                             text=True, timeout=120).stdout
+        missing = [f for f in ("ass", "loudnorm", "amix", "silenceremove")
+                   if f" {f} " not in out]
+        check("ffmpeg filters", not missing, f"missing {missing} ({exe})")
+    except Exception as exc:
+        check("ffmpeg filters", False, repr(exc))
+
+    # 2. cairo / fonts
+    try:
+        import cairosvg  # noqa: F401
+        shot = {"scene": "crypt", "subject": "bone", "action": "leans into frame",
+                "dur": 2.0, "flags": sheet.parse_action("leans into frame")}
+        img = sheet.render_frame(shot, 0.0, 0.5)
+        check("vector frame render", img.size == (sheet.W, sheet.H), f"got {img.size}")
+    except Exception as exc:
+        check("vector frame render", False, repr(exc))
+
+    # 3. Gemini request shape (client-side validation only, no network)
+    try:
+        from google.genai import types  # noqa: F401
+
+        cfg, content = _build_request(types, "Self test line.", "Charon", "brisk", True)
+        dump = cfg.model_dump(exclude_none=True)
+        ok = bool(dump.get("speech_config", {})
+                  .get("voice_config", {})
+                  .get("prebuilt_voice_config", {})
+                  .get("voice_name"))
+        check("gemini request shape", ok, f"voice missing in {dump}")
+        parts = content.model_dump(exclude_none=True)["parts"]
+        check("style in speech_metadata (not in text)",
+              parts[0].get("speech_metadata", {}).get("style") == "brisk"
+              and "brisk" not in parts[0]["text"], str(parts))
+    except Exception as exc:
+        check("gemini request shape", False, repr(exc))
+
+    # 4. SFX engine (all cues, CC0 loader or synth fallback)
+    try:
+        from sfx_mixer import ALL_CUES, get_sfx
+
+        for cue in ALL_CUES:
+            path = get_sfx(cue)
+            assert path.exists() and path.stat().st_size > 1024, cue
+        check("sfx cues", True, f"{len(ALL_CUES)} cues")
+    except Exception as exc:
+        check("sfx cues", False, repr(exc))
+
+    # 5. captions: build an ASS file and confirm libass accepts it
+    try:
+        words = [{"word": w, "start": 0.2 + i * 0.3, "end": 0.45 + i * 0.3}
+                 for i, w in enumerate(["DON'T", "PUSH!", "He's", "going", "to", "BURST!"])]
+        ass = DIST / "selftest.ass"
+        make_ass(words, ass, 2.2)
+        exe = ffmpeg_exe()
+        proc = subprocess.run(
+            [exe, "-hide_banner", "-loglevel", "error", "-y",
+             "-f", "lavfi", "-i", "color=c=black:s=1080x1920:d=3",
+             "-vf", f"ass={ass.relative_to(ROOT)}", "-frames:v", "24",
+             "-f", "null", "-"], capture_output=True, text=True, timeout=180)
+        check("libass captions", proc.returncode == 0, proc.stderr[-300:])
+        ass.unlink(missing_ok=True)
+    except Exception as exc:
+        check("libass captions", False, repr(exc))
+
+    print("\nSELF-TEST")
+    for name, ok, detail in checks:
+        print(f"  {'PASS' if ok else 'FAIL'}  {name:38s} {detail if not ok else ''}")
+    if problems:
+        print(f"\n{len(problems)} problem(s) found:\n  " + "\n  ".join(problems))
+        return 1
+    print("\nAll checks passed - safe to render.")
+    return 0
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="Bone & Pip Shorts renderer")
     ap.add_argument("--mode", choices=["test", "full"], default="test")
     ap.add_argument("--script", default="scripts/ep001-bone-pip-short.txt")
     ap.add_argument("--compare-line3", default="false")
+    ap.add_argument("--selftest", action="store_true",
+                    help="validate ffmpeg/cairo/gemini shape/sfx/captions, then exit")
     args = ap.parse_args()
+    if args.selftest:
+        return selftest()
 
     os.chdir(ROOT)
     DIST.mkdir(exist_ok=True)
@@ -723,8 +862,8 @@ def main() -> int:
             if os.getenv("BONE_PIP_MOCK_TTS") == "1" or not os.getenv("GEMINI_API_KEY"):
                 log(f"compare-line3: skipping {voice_name} (no GEMINI_API_KEY / mock mode)")
                 continue
-            raw, mime = _gemini_synthesize(line3, voice_name, rows[2]["style"],
-                                           os.environ["GEMINI_API_KEY"])
+            raw, mime, _model = _gemini_synthesize(line3, voice_name, rows[2]["style"],
+                                                   os.environ["GEMINI_API_KEY"])
             wav = cmp_dir / f"line3_{voice_name.lower()}.wav"
             _decode_to_wav(raw, mime, wav)
             manifest.append({"voice": voice_name, "file": wav.name,
