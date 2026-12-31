@@ -215,6 +215,32 @@ and attribution terms before shipping it.
 * `dist/words.json`, `dist/captions.ass`, `dist/shots.json`
 * `dist/line3_compare/` (when requested)
 
+## 6b. Troubleshooting
+
+The workflow runs `python scripts/runner_build.py --selftest` **before** rendering.
+It validates, in ~10 seconds and without using any API quota:
+
+| Check | Catches |
+| --- | --- |
+| `ffmpeg filters` | missing `ass` / `loudnorm` / `amix` / `silenceremove` |
+| `vector frame render` | cairo missing, SVG rig errors |
+| `gemini request shape` | SDK changes to `SpeechMetadata` / `SpeechConfig` |
+| `style in speech_metadata` | style accidentally leaking into spoken text |
+| `sfx cues` | SFX synth or CC0 asset failures |
+| `libass captions` | ASS syntax / font problems |
+
+Voice wiring rules the SDK enforces (they broke a build once, so they are pinned
+by the self-test):
+
+* the **voice** (`Charon`, `Puck`, `Fenrir`, …) goes in
+  `GenerateContentConfig.speech_config.voice_config.prebuilt_voice_config.voice_name`;
+* the **style** goes in `Part.speech_metadata.style` — `SpeechMetadata` accepts
+  only `speaker` and `style`, never `voice`;
+* `response_modalities=["AUDIO"]` is required for TTS calls;
+* if `gemini-3.8-flash-tts` is unavailable the runner automatically falls back to
+  `gemini-2.5-flash-preview-tts` → `gemini-2.5-pro-preview-tts` (override with
+  `GEMINI_TTS_MODEL`).
+
 ## 7. Repository layout
 
 | Path | Purpose |
