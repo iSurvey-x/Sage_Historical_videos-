@@ -89,6 +89,40 @@ VOICE = {
 ENERGY_WORDS = ("upbeat energetic delivery, brisk pace, expressive, "
                 "lively emphasis, quick rhythm")
 
+#: Action-driven delivery tweaks (same idea as the History-Videos library):
+#: the script's [.. | .. | action] tag changes HOW the line is performed.
+ACTION_STYLES = (
+    ("shake cam", "straining and breathless while shoving something heavy"),
+    ("sweat drops", "straining and breathless while shoving something heavy"),
+    ("leans into frame", "leaning in knowingly, crisp and wry"),
+    ("leans forward", "leaning in knowingly, crisp and wry"),
+    ("side-eye", "sly teasing side-eye, dry and cheeky"),
+    ("title", "dry deadpan theatrical delivery, clear finish"),
+    ("crown slams", "booming, triumphant herald voice"),
+    ("stars in eyes", "giddy, starstruck, delighted squeak"),
+    ("horse leaps", "rapid rising suspense, urgent and breathless"),
+    ("candle snuffs", "hushed, slow, dropping to a whisper"),
+    ("hands clasped", "sweetly hopeful, innocent and polite"),
+    ("cackles", "wheezing sarcastic cackle, outraged delight"),
+    ("looting", "rapid, outraged, scandalised gossip delivery"),
+    ("flames, coins", "mock serious then suddenly shocked"),
+    ("measuring", "whispered suspense, barely breathing"),
+    ("gulp", "terrified squeak, tiny voice"),
+    ("eyes narrow", "slow and savouring, dangerously calm"),
+    ("green puff", "explosive, horrified glee, huge emphasis"),
+    ("sits on coffin", "deadpan, smug, perfectly satisfied"),
+    ("coffin thud loop", "teasing conspiratorial whisper, hook into the next line"),
+)
+
+
+def action_style(action: str) -> str:
+    """Return the extra delivery direction for a script action tag."""
+    low = (action or "").lower()
+    for needle, suffix in ACTION_STYLES:
+        if needle in low:
+            return suffix
+    return ""
+
 #: Words that get the crimson danger highlight in captions.
 DANGER_WORDS = {"BURST", "FIRE", "DEAD", "SCREAMS", "STOLE", "STRIPPED",
                 "SLAMS", "PUSH", "PUSHED", "JUMPS"}
@@ -339,10 +373,13 @@ def _decode_to_wav(raw: bytes, mime: str, out_path: Path) -> None:
     tmp.unlink(missing_ok=True)
 
 
-def tts_segment(text: str, speaker: str, style: str) -> Path:
+def tts_segment(text: str, speaker: str, style: str, action: str = "") -> Path:
     """Return a cached, trimmed WAV for one spoken segment."""
     voice, default_style = VOICE[speaker]
+    extra = action_style(action)
     style = f"{style or default_style}; {ENERGY_WORDS}"
+    if extra:
+        style = f"{style}; {extra}"
 
     def cache_path(model: str) -> Path:
         key = hashlib.sha256(
@@ -412,7 +449,8 @@ def build_line_audio(row: dict, idx: int) -> tuple[np.ndarray, list[tuple[float,
     spans = []
     for kind, payload in split_segments(row["text"]):
         if kind == "speak":
-            path = tts_segment(payload, row["speaker"], row["style"])
+            path = tts_segment(payload, row["speaker"], row["style"],
+                               row.get("action", ""))
             pcm = read_pcm(path)
             spans.append((len(segs) / RATE, payload))
             segs.append(pcm)

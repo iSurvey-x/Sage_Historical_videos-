@@ -22,6 +22,15 @@ on:
           - "false"
           - "true"
         default: "false"
+      tts_speed:
+        description: "Voice pace: 1.0 = raw Gemini, 1.14 = energetic (default), 1.25 = very fast, 1.35 = hyper"
+        type: choice
+        options:
+          - "1.0"
+          - "1.14"
+          - "1.25"
+          - "1.35"
+        default: "1.14"
 
 permissions:
   contents: read
@@ -94,6 +103,7 @@ jobs:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
           CF_API_TOKEN: ${{ secrets.CF_API_TOKEN }}
+          BONE_PIP_TTS_SPEED: ${{ inputs.tts_speed }}
           BONE_PIP_REQUIRE_WHISPER: "1"
         run: |
           python scripts/runner_build.py \
