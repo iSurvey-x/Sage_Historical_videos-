@@ -194,6 +194,7 @@ Environment flags:
 | --- | --- |
 | `GEMINI_API_KEY` | Required for real voices. |
 | `GEMINI_TTS_MODEL` | Override the TTS model (default `gemini-3.8-flash-tts`). |
+| `BONE_PIP_TTS_SPEED` | Voice pace multiplier (pitch-preserving `atempo`). `1.0` raw, **`1.14` default**, `1.25` very fast, `1.35` hyper. Also selectable in the Actions UI as the `tts_speed` input. |
 | `BONE_PIP_MOCK_TTS=1` | Local layout QA only — sine-tone "voices". |
 | `BONE_PIP_REQUIRE_WHISPER=1` | Fail loudly if Whisper is unavailable (set in CI). |
 
