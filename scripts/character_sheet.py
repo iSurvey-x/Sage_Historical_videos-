@@ -1205,12 +1205,18 @@ def render_frame(shot: dict, t: float, p: float) -> Image.Image:
     fg: list[str] = []
 
     # ---------------- scene-wide VFX ----------------
-    if "flames" in flags:
-        for i in range(6):
-            fx = 90 + i * 180 + _wave(t, 0.7, i * 0.31) * 14
+    burning_scene = (scene or "").lower() in ("burning town", "funeral street")
+    if "flames" in flags or burning_scene:
+        n_flames = 6 if "flames" in flags else 4
+        for i in range(n_flames):
+            fx = 90 + i * (900 / max(1, n_flames - 1)) + _wave(t, 0.7, i * 0.31) * 14
             fh = 0.85 + 0.35 * _rng("fl", i)
-            fg.append(rig_flame(fx, FLOOR_Y - 8, 1.15 * fh, t, seed=i * 1.7, op=0.95))
-        fg.append(_e(W / 2, FLOOR_Y - 60, W * 0.6, 260, fill="#F97316", op=0.10,
+            fg.append(rig_flame(fx, FLOOR_Y - 8, 1.25 * fh, t, seed=i * 1.7,
+                                op=0.95))
+        fg.append(_e(W / 2, FLOOR_Y - 60, W * 0.62, 300, fill="#F97316", op=0.13,
+                     extra='filter="url(#blurHaze)"'))
+        # warm wash over the whole stage so the town reads as alight
+        fg.append(_e(W / 2, 900, 620, 760, fill="#F97316", op=0.06,
                      extra='filter="url(#blurHaze)"'))
 
     # ---------------- cast blocking ----------------
@@ -1227,13 +1233,13 @@ def render_frame(shot: dict, t: float, p: float) -> Image.Image:
         gas = max(0.0, min(1.0, (p - 0.22) * 2.0)) if "burst" in flags else 0.0
         strain = 1.0 if ("shake" in flags or "burst" in flags) else 0.0
         cast.append(place(rig_coffin(t, strain=strain, crack=crack, gas=gas),
-                          540, FLOOR_Y, 1.0))
+                          540, FLOOR_Y, 1.06))
         flee = _ease_in_out((p - 0.18) / 0.6) if "flee" in flags else 0.0
         for i, (px, sgn) in enumerate(((250, -1), (830, 1))):
             rig = rig_pip(t, mood="panic", pose="strain" if flee == 0 else "flee",
                           sweat=("sweat" in flags))
             cast.append(put(rig, px + sgn * flee * 360, FLOOR_Y,
-                            1.05, rot=sgn * flee * 16))
+                            1.28, rot=sgn * flee * 16))
         if "burst" in flags and p > 0.2:
             cast.append(place(rig_coffin(t, strain=0.0, crack=1.0, gas=gas),
                               540, FLOOR_Y, 1.0))
@@ -1258,7 +1264,7 @@ def render_frame(shot: dict, t: float, p: float) -> Image.Image:
             wy = FLOOR_Y + 26 * abs(_wave(t, 1.35))
         cast.append(put(rig_william(t, crown_dy=crown_dy, crown_rot=crown_rot,
                                     shock=shock, lean=1.0 if "lean" in flags else 0.0,
-                                    dead=dead), 540, wy, 1.16))
+                                    dead=dead), 540, wy, 1.4))
 
     elif subject == "servants":
         for i in range(3):
@@ -1268,20 +1274,20 @@ def render_frame(shot: dict, t: float, p: float) -> Image.Image:
                                           carry="chair" if i % 2 else "chest",
                                           phase=i * 1.3),
                               0, 0, 1.0))
-        cast.append(put(rig_william(t, shock=1.0, dead=0.3), 540, FLOOR_Y + 90, 0.92))
+        cast.append(put(rig_william(t, shock=1.0, dead=0.3), 540, FLOOR_Y + 96, 1.05))
 
     elif subject == "angry man":
-        cast.append(place(rig_angry_man(300, FLOOR_Y, 1.25, t), 0, 0, 1.0))
-        cast.append(put(rig_william(t, crown_dy=0, dead=0.2), 800, FLOOR_Y - 120, 0.86))
+        cast.append(place(rig_angry_man(300, FLOOR_Y, 1.6, t), 0, 0, 1.0))
+        cast.append(put(rig_william(t, crown_dy=0, dead=0.2), 812, FLOOR_Y - 130, 1.0))
         if "coins" in flags:
             cast.append(rig_coins(t, p, 420, FLOOR_Y - 300))
 
     else:  # bone / pip dialogue shots
         if "sit" in flags:
             cast.append(place(rig_coffin(t, strain=0.0, crack=0.0, gas=0.0),
-                              540, FLOOR_Y, 1.0))
+                              540, FLOOR_Y, 1.06))
             cast.append(put(rig_bone(t, pose="sit", sit=True), 540,
-                            FLOOR_Y - 196, 1.0))
+                            FLOOR_Y - 208, 1.16))
         else:
             lean = _ease_out(min(1.0, p * 3.0)) if "lean" in flags else 0.0
             bx = 300 - lean * 70
@@ -1289,10 +1295,10 @@ def render_frame(shot: dict, t: float, p: float) -> Image.Image:
                 pose = "cackle" if "cackle" in flags else (
                     "lean" if "lean" in flags else (
                         "narrow" if "narrow" in flags else "idle"))
-                cast.append(put(rig_bone(t, pose=pose), bx, FLOOR_Y, 1.0,
+                cast.append(put(rig_bone(t, pose=pose), bx, FLOOR_Y, 1.34,
                                 rot=-lean * 5))
                 if "lean" in flags or scene in ("crypt",):
-                    cast.append(put(rig_pip(t, pose="idle"), 840, FLOOR_Y, 0.86))
+                    cast.append(put(rig_pip(t, pose="idle"), 862, FLOOR_Y, 1.12))
             else:
                 pose = "measuring" if "measuring" in flags else (
                     "gulp" if "gulp" in flags else (
@@ -1301,8 +1307,8 @@ def render_frame(shot: dict, t: float, p: float) -> Image.Image:
                                         ("starstruck" if "stars" in flags else "neutral"),
                                         sweat=("sweat" in flags),
                                         gulp=_ease_out(min(1.0, p * 2.0)) if "gulp" in flags else 0.0),
-                                700, FLOOR_Y, 1.05))
-                cast.append(put(rig_bone(t, pose="idle"), 260, FLOOR_Y, 0.94))
+                                672, FLOOR_Y, 1.38))
+                cast.append(put(rig_bone(t, pose="idle"), 236, FLOOR_Y, 1.2))
 
     # ---------------- the warhorse (over the burning town) ----------------
     if "leap" in flags:
@@ -1314,8 +1320,12 @@ def render_frame(shot: dict, t: float, p: float) -> Image.Image:
                        extra='filter="url(#blurHaze)"'))
         cast.append(place(f'<g filter="url(#glow)">{rig_horse(t, rear=rear, dust=True)}</g>',
                           hx, hy, 1.02, rot=horse_rot))
-        cast.append(put(rig_william(t, shock=max(0.0, min(1.0, p * 1.8))),
-                        hx - 40, hy - 300, 0.62, rot=horse_rot * 0.6))
+        # rider sits ON the high-pommel saddle: hips at the saddle, legs astride
+        seat_x = hx - 66
+        seat_y = hy - 408
+        cast.append(put(rig_william(t, shock=max(0.0, min(1.0, p * 1.8)),
+                                    lean=1.0),
+                        seat_x, seat_y, 0.62, rot=horse_rot * 0.7))
 
     # ---------------- deathbed candle ----------------
     if "snuff" in flags:
@@ -1326,7 +1336,7 @@ def render_frame(shot: dict, t: float, p: float) -> Image.Image:
 
     # ---------------- floating gold serif title ----------------
     if "title" in flags:
-        ty = 300 + _wave(t, 0.5) * 10
+        ty = 470 + _wave(t, 0.5) * 10
         op = min(1.0, p * 4.0) * min(1.0, (1.0 - p) * 6.0 + 0.2)
         fg.append(f'<g opacity="{op:.3f}">')
         fg.append(f'<g filter="url(#blurSoft)">{_t(W / 2, ty, "WILLIAM", 132, TITLE_GOLD, SERIF, "700", ls=14)}</g>')

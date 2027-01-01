@@ -50,10 +50,19 @@ DIST = ROOT / "dist"
 
 RATE = 24000                 # TTS working sample rate (mono)
 FPS = 24
-GAP = 0.14                   # tight gap between dialogue lines
-LONG_PAUSE = 0.55            # <long pause>
-LEAD_IN = 0.18               # tiny breath before the first word
-TAIL = 0.65                  # outro breathing room after the last word
+GAP = 0.09                   # tight gap between dialogue lines
+LONG_PAUSE = 0.50            # <long pause>
+LEAD_IN = 0.07               # tiny breath before the first word
+TAIL = 0.45                  # outro breathing room after the last word
+
+#: Playback speed-up applied to every TTS line (pitch-preserving atempo).
+#: 1.0 = raw Gemini pace. 1.14 keeps it energetic without sounding rushed.
+def tts_speed() -> float:
+    try:
+        v = float(os.getenv("BONE_PIP_TTS_SPEED", "1.14"))
+    except ValueError:
+        v = 1.14
+    return min(2.0, max(0.6, v))
 
 TTS_MODEL = os.getenv("GEMINI_TTS_MODEL", "gemini-3.8-flash-tts")
 #: Tried in order until one works, so a model rename never breaks a build.
@@ -67,8 +76,18 @@ def tts_models() -> list[str]:
         if model and model not in out:
             out.append(model)
     return out
-VOICE = {"BONE": ("Charon", "brisk, theatrical dark-history narrator, sharp comedic timing"),
-         "PIP": ("Puck", "panicked, breathless gravedigger")}
+VOICE = {
+    "BONE": ("Charon",
+             "fast, energetic, theatrical dark-history narrator; punchy punchlines, "
+             "playful menace, quick comedic timing, never slow or sleepy"),
+    "PIP": ("Puck",
+            "panicked, breathless, rapid-fire gravedigger; squeaky, high-energy, "
+            "talking way too fast because he is terrified"),
+}
+
+#: Words appended to every style so the delivery stays lively.
+ENERGY_WORDS = ("upbeat energetic delivery, brisk pace, expressive, "
+                "lively emphasis, quick rhythm")
 
 #: Words that get the crimson danger highlight in captions.
 DANGER_WORDS = {"BURST", "FIRE", "DEAD", "SCREAMS", "STOLE", "STRIPPED",
@@ -307,23 +326,27 @@ def _decode_to_wav(raw: bytes, mime: str, out_path: Path) -> None:
     else:
         in_args = ["-f", "s16le", "-ar", "24000", "-ac", "1"]
 
-    trim = ("silenceremove=start_periods=1:start_threshold=-45dB:start_silence=0.02,"
-            "areverse,"
-            "silenceremove=start_periods=1:start_threshold=-45dB:start_silence=0.02,"
-            "areverse")
+    # Trim dead air at both ends, squeeze out long mid-line gaps, then speed the
+    # whole line up (atempo keeps the pitch).
+    head_tail = ("silenceremove=start_periods=1:start_threshold=-45dB:start_silence=0.02")
+    mid = ("silenceremove=stop_periods=-1:stop_duration=0.22:"
+           "stop_threshold=-42dB:stop_silence=0.05")
+    trim = f"{head_tail},{mid},areverse,{head_tail},areverse"
+    speed = tts_speed()
+    filters = trim if abs(speed - 1.0) < 0.005 else f"{trim},atempo={speed:.3f}"
     run([ffmpeg_exe(), "-y", *in_args, "-i", tmp,
-         "-af", trim, "-ac", "1", "-ar", RATE, "-c:a", "pcm_s16le", out_path])
+         "-af", filters, "-ac", "1", "-ar", RATE, "-c:a", "pcm_s16le", out_path])
     tmp.unlink(missing_ok=True)
 
 
 def tts_segment(text: str, speaker: str, style: str) -> Path:
     """Return a cached, trimmed WAV for one spoken segment."""
     voice, default_style = VOICE[speaker]
-    style = style or default_style
+    style = f"{style or default_style}; {ENERGY_WORDS}"
 
     def cache_path(model: str) -> Path:
         key = hashlib.sha256(
-            f"v4|{model}|{speaker}|{voice}|{style}|{text}".encode("utf-8")
+            f"v5|{model}|{speaker}|{voice}|{style}|{text}|{tts_speed():.3f}".encode("utf-8")
         ).hexdigest()
         return CACHE_TTS / f"{key}.wav"
 
@@ -551,9 +574,9 @@ def make_ass(words: list[dict], out_path: Path, total_dur: float) -> None:
          "MarginL, MarginR, MarginV, Encoding"),
         # Borderless: BorderStyle 1 (outline only), no opaque box.
         (f"Style: Caption,Nunito,82,{ASS_WHITE},{ASS_WHITE},&H00000000,&H00000000,"
-         "-1,0,0,0,100,100,0,0,1,6,1,2,60,60,300,1"),
-        (f"Style: Title,Georgia,126,{ASS_GOLD},{ASS_GOLD},&H007A5A12,&H00000000,"
-         "-1,0,0,0,100,100,12,0,1,3,2,8,60,60,300,1"),
+         "-1,0,0,0,100,100,0,0,1,7,2,8,60,60,235,1"),
+        (f"Style: Title,Georgia,120,{ASS_GOLD},{ASS_GOLD},&H007A5A12,&H00000000,"
+         "-1,0,0,0,100,100,12,0,1,3,2,8,60,60,470,1"),
         "",
         "[Events]",
         "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text",
@@ -567,7 +590,7 @@ def make_ass(words: list[dict], out_path: Path, total_dur: float) -> None:
         t1 = min(t1, total_dur)
         events.append(
             f"Dialogue: 0,{_ass_time(t0)},{_ass_time(t1)},Title,,0,0,0,,"
-            r"{\an8\pos(540,300)\fad(220,260)}WILLIAM"
+            r"{\an8\pos(540,470)\fad(220,260)}WILLIAM"
         )
 
     # ---------- captions, word by word ----------
@@ -804,7 +827,7 @@ def main() -> int:
     final_audio = DIST / "final_audio.wav"
     run([ffmpeg_exe(), "-y", "-i", voice_wav, "-i", sfx_wav,
          "-filter_complex",
-         "[0:a][1:a]amix=inputs=2:duration=first:weights=1.0 0.85:normalize=0,"
+         "[0:a][1:a]amix=inputs=2:duration=first:weights=1.0 1.15:normalize=0,"
          "loudnorm=I=-14:TP=-1.5:LRA=9[a]",
          "-map", "[a]", "-ac", "2", "-ar", "48000", "-c:a", "pcm_s16le", final_audio])
 
